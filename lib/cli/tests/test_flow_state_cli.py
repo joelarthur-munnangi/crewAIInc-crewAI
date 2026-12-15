@@ -7,9 +7,9 @@ from pathlib import Path
 import sqlite3
 
 from click.testing import CliRunner
+from crewai_cli import flow_state_cli
+from crewai_cli.cli import crewai, flow_state, flow_states
 import pytest
-
-from crewai_cli.cli import flow_state, flow_states
 
 
 FLOW_UUID = "11111111-1111-4111-8111-111111111111"
@@ -84,6 +84,220 @@ def test_json_output_is_the_stored_record(store: Path) -> None:
         "timestamp": "2026-11-15T10:00:00+00:00",
         "state": {"id": FLOW_UUID, "topic": "café", "count": 1},
     }
+
+
+@pytest.fixture
+def value_store(tmp_path: Path, value: object) -> Path:
+    return _create_store(
+        tmp_path / "flow_states.db",
+        [
+            (FLOW_UUID, "draft", "2026-11-15T10:00:00+00:00", '{"value": 0}'),
+            (
+                FLOW_UUID,
+                "review",
+                "2026-11-15T10:05:00+00:00",
+                json.dumps({"value": value}),
+            ),
+        ],
+    )
+
+
+@pytest.mark.parametrize(
+    "value, expected, warnings",
+    [
+        pytest.param(float("nan"), None, [("", "NaN")], id="nan"),
+        pytest.param(float("inf"), None, [("", "Infinity")], id="positive-infinity"),
+        pytest.param(-float("inf"), None, [("", "-Infinity")], id="negative-infinity"),
+        pytest.param(
+            {"nested": {"score": float("nan")}},
+            {"nested": {"score": None}},
+            [(".nested.score", "NaN")],
+            id="nested-dict",
+        ),
+        pytest.param(
+            [0, [float("inf")]], [0, [None]], [("[1][0]", "Infinity")], id="nested-list"
+        ),
+        pytest.param(
+            {"a.b": [float("nan"), None, "NaN"], "x[0]": -float("inf")},
+            {"a.b": [None, None, "NaN"], "x[0]": None},
+            [('["a.b"][0]', "NaN"), ('["x[0]"]', "-Infinity")],
+            id="multiple-values-and-literal-keys",
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    "command, record_ids",
+    [
+        pytest.param("state", ("2",), id="state"),
+        pytest.param("diff", ("2", "1"), id="diff-before"),
+        pytest.param("diff", ("1", "2"), id="diff-after"),
+    ],
+)
+def test_json_replaces_non_finite_state_values(
+    value_store: Path,
+    command: str,
+    record_ids: tuple[str, ...],
+    expected: object,
+    warnings: list[tuple[str, str]],
+) -> None:
+    before = value_store.read_bytes()
+    result = CliRunner().invoke(
+        crewai,
+        ["flow", command, FLOW_UUID, *record_ids, "--db", str(value_store), "--json"],
+        catch_exceptions=False,
+    )
+
+    assert result.exit_code == 0, result.output
+    assert result.exception is None
+    output = json.loads(result.stdout, parse_constant=_reject_json_constant)
+    if command == "state":
+        assert output["record_id"] == 2
+        assert output["state"] == {"value": expected}
+        path = "state.value"
+    else:
+        side = "before" if record_ids[0] == "2" else "after"
+        other_side = "after" if side == "before" else "before"
+        assert output[side]["record_id"] == 2
+        assert output["identical"] is False
+        assert output["changes"] == [
+            {"path": ["value"], "kind": "changed", side: expected, other_side: 0}
+        ]
+        path = f"changes[0].{side}"
+    assert result.stderr.splitlines() == [
+        f"Warning: Replaced {token} at {path}{suffix} with null in JSON output."
+        for suffix, token in warnings
+    ]
+    assert value_store.read_bytes() == before
+
+
+def _reject_json_constant(token: str) -> None:
+    pytest.fail(f"Unexpected non-JSON constant: {token}")
+
+
+def test_flow_json_fallback_does_not_mutate_payload(
+    capsys: pytest.CaptureFixture,
+) -> None:
+    payload = {"state": [float("nan"), {"score": float("inf")}]}
+    original = json.dumps(payload)
+
+    flow_state_cli._echo_flow_json(payload)
+
+    assert json.dumps(payload) == original
+    assert (
+        capsys.readouterr().out
+        == '{\n  "state": [\n    null,\n    {\n      "score": null\n    }\n  ]\n}\n'
+    )
+
+
+def test_flow_json_skips_fallback_for_valid_payload(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    def unexpected_walk(*args: object) -> None:
+        pytest.fail("Valid output should not use the fallback")
+
+    monkeypatch.setattr(
+        flow_state_cli, "_replace_non_finite", unexpected_walk, raising=False
+    )
+    payload = {"state": [1, None, "NaN"]}
+
+    flow_state_cli._echo_flow_json(payload)
+
+    captured = capsys.readouterr()
+    assert captured.out == json.dumps(payload, indent=2, allow_nan=False) + "\n"
+    assert captured.err == ""
+
+
+@pytest.mark.parametrize(
+    "failure", [TypeError("unsupported object"), ValueError("unrelated error")]
+)
+def test_flow_json_reports_unrelated_serialization_failure(
+    failure: Exception, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    def fail(*args: object, **kwargs: object) -> str:
+        raise failure
+
+    monkeypatch.setattr(flow_state_cli.json, "dumps", fail)
+    flow_state_cli._echo_flow_json({"state": [1]})
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == f"Error: Cannot write Flow JSON: {failure}\n"
+
+
+@pytest.mark.parametrize("value", [17, 3.5, None, "NaN or Infinity"])
+@pytest.mark.parametrize("command", ["state", "diff"])
+def test_json_preserves_valid_state_values(
+    value_store: Path, value: object, command: str
+) -> None:
+    record_ids = ["2"] if command == "state" else ["1", "2"]
+    result = CliRunner().invoke(
+        crewai,
+        ["flow", command, FLOW_UUID, *record_ids, "--db", str(value_store), "--json"],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert result.stderr == ""
+    output = json.loads(result.stdout, parse_constant=_reject_json_constant)
+    common = {
+        "storage": "flow_states",
+        "db": str(value_store),
+        "flow_uuid": FLOW_UUID,
+    }
+    review = {
+        "record_id": 2,
+        "method_name": "review",
+        "timestamp": "2026-11-15T10:05:00+00:00",
+    }
+    if command == "state":
+        assert output == {**common, **review, "state": {"value": value}}
+    else:
+        assert output == {
+            **common,
+            "before": {
+                "record_id": 1,
+                "method_name": "draft",
+                "timestamp": "2026-11-15T10:00:00+00:00",
+            },
+            "after": review,
+            "identical": False,
+            "changes": [
+                {"path": ["value"], "kind": "changed", "before": 0, "after": value}
+            ],
+        }
+
+
+@pytest.mark.parametrize("value", [float("nan")], ids=["nan"])
+def test_json_diff_omits_unchanged_non_finite_values(value_store: Path) -> None:
+    result = CliRunner().invoke(
+        crewai,
+        ["flow", "diff", FLOW_UUID, "2", "2", "--db", str(value_store), "--json"],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert result.stderr == ""
+    output = json.loads(result.stdout, parse_constant=_reject_json_constant)
+    assert output["identical"] is True
+    assert output["changes"] == []
+
+
+@pytest.mark.parametrize("value", [float("nan")], ids=["nan"])
+@pytest.mark.parametrize(
+    "command, record_ids, expected",
+    [
+        ("state", ("2",), '"value": NaN'),
+        ("diff", ("1", "2"), "~ value: 0 -> NaN"),
+    ],
+)
+def test_text_still_displays_non_finite_state_values(
+    value_store: Path, command: str, record_ids: tuple[str, ...], expected: str
+) -> None:
+    result = CliRunner().invoke(
+        crewai, ["flow", command, FLOW_UUID, *record_ids, "--db", str(value_store)]
+    )
+
+    assert result.exit_code == 0, result.output
+    assert result.stderr == ""
+    assert expected in result.stdout
 
 
 def test_text_output_names_the_storage_kind_and_the_record(store: Path) -> None:
